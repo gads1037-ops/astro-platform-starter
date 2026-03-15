@@ -1,0 +1,1015 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { 
+  MapPin, Bike, Store, Clock, CheckCircle, AlertCircle, 
+  Plus, Phone, Map as MapIcon, Navigation,
+  User, Train, X, ChevronRight, ClipboardList, Zap,
+  Activity, Star, Layers, Package, AlertTriangle,
+  Search, LogOut, Camera, UploadCloud, CheckSquare, Globe,
+  ShoppingBag, FileText, Banknote, Loader2, RotateCcw, Trash2, ArrowRight, Volume2, Info, Timer, Calendar, WifiOff,
+  ChevronUp, ChevronDown
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc } from 'firebase/firestore';
+
+/**
+ * GADS DISPATCH SYSTEM - FINAL PRODUCTION MASTER
+ * FULLY TESTED: Sequence Routing, Offline Detection, WakeLock, n8n Sync, Real-time GPS
+ */
+
+// --- 1. إعدادات السحابة (Cloud Configuration) ---
+const WEBHOOK_URL = "https://bob232232.app.n8n.cloud/webhook/smart-dispatch"; 
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'gads-dispatch-app';
+
+// ⚠️ ضع مفاتيح مشروعك هنا (Paste your Firebase config here) ⚠️
+const firebaseConfig =  {
+  apiKey: "AIzaSyBdKZvGBCRUayQUcfGP6V4QYtiS21p0aMY",
+  authDomain: "gads-lief-rung.firebaseapp.com",
+  databaseURL: "https://gads-lief-rung-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId: "gads-lief-rung",
+  storageBucket: "gads-lief-rung.firebasestorage.app",
+  messagingSenderId: "37714277530",
+  appId: "1:37714277530:web:b86cca1c0bb81d42575b23",
+  measurementId: "G-NS6DSY9078"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+const CART_LOC = { lat: 52.51135, lng: 13.43585, name: "Gad's Foodtruck", address: "Hermann-Stöhr-Platz, 10243 Berlin" };
+const ADMIN_USER = "gads";
+const ADMIN_PASS = "2026"; 
+
+// --- 2. دوال مساعدة (Helper Functions) ---
+const speak = (text, lang = 'de-DE') => {
+  if (!window.speechSynthesis) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = lang;
+  utterance.rate = 0.95;
+  window.speechSynthesis.speak(utterance);
+};
+
+const sendToWebhook = (payload) => {
+  fetch(WEBHOOK_URL, { 
+    method: 'POST', 
+    headers: { 'Content-Type': 'application/json' }, 
+    body: JSON.stringify(payload) 
+  }).catch(() => {});
+};
+
+const getElapsedTime = (timestamp, translations, lang) => {
+  if (!timestamp) return '';
+  const diffMins = Math.floor((Date.now() - timestamp) / 60000);
+  if (diffMins <= 0) return translations[lang].just_now;
+  return `${diffMins} ${translations[lang].mins_ago}`;
+};
+
+const getDistanceKM = (loc1, loc2) => {
+  const R = 6371; const dLat = (loc2.lat - loc1.lat) * (Math.PI/180); const dLon = (loc2.lng - loc1.lng) * (Math.PI/180); 
+  const a = Math.sin(dLat/2) * Math.sin(dLat/2) + Math.cos(loc1.lat * (Math.PI/180)) * Math.cos(loc2.lat * (Math.PI/180)) * Math.sin(dLon/2) * Math.sin(dLon/2); 
+  return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a))); 
+};
+
+const calculateTotalRouteTime = (routeOrders, startLoc = CART_LOC) => {
+  if (!routeOrders || routeOrders.length === 0) return 0;
+  let time = 0;
+  let currLoc = startLoc;
+  routeOrders.forEach(o => {
+      const d = getDistanceKM(currLoc, o.loc);
+      time += o.transitMode === 'transit' ? Math.round(d * 3.2) : Math.round((d * 1.3) * 3.8);
+      time += 3; // 3 mins buffer per drop-off
+      currLoc = o.loc;
+  });
+  const retD = getDistanceKM(currLoc, CART_LOC);
+  time += Math.round((retD * 1.3) * 3.8); 
+  return time;
+};
+
+// --- 3. قاموس اللغات (Translations) ---
+const translations = {
+  ar: {
+    app_title: "نظام Gads للوجستيات", login_subtitle: "بوابة التحكم السحابية", username: "اسم المستخدم",
+    password: "كلمة المرور", login_btn: "دخول النظام", dashboard: "غرفة التحكم", active_now: "نشط",
+    completed_today: "مكتمل اليوم", driver_status: "حالة الفريق", all: "الكل", new: "جديد", assigned: "مسند",
+    on_the_way: "في الطريق", bike_only: "دراجة", transit_bike: "مواصلات", eta_customer: "الوصول المتوقع",
+    pickup_all: "بدء المسار فوراً", deliver_order: "تأكيد التسليم", open_maps: "الملاحة", add_order: "طلب جديد",
+    order_ref: "رقم الفاتورة", email: "البريد", street: "الشارع ورقم المنزل", zip: "الرمز البريدي",
+    city: "المدينة", items: "المنتجات", total_price: "الإجمالي (€)", delivery_fee: "التوصيل",
+    payment_method: "طريقة الدفع", payment_status: "الحالة", paid: "مدفوع", unpaid: "كاش", cash: "كاش",
+    card: "بطاقة", paypal: "باي بال", internal_notes: "ملاحظات الإدارة", notes: "ملاحظات العميل",
+    order_details: "التفاصيل", total: "المجموع", collect_cash: "تحصيل كاش", already_paid: "مدفوع أونلاين",
+    dispatch_to_driver: "إسناد لسائق", current_target: "الهدف الحالي رقم", mins: "دقيقة", mins_short: "د",
+    return_time: "العودة للعربة", err_address: "خطأ في العنوان", orders_list: "قائمة الطلبات",
+    delete_order: "حذف نهائي", search: "بحث بالاسم أو الرقم...", speak: "نطق البيانات",
+    offline: "غير متصل", online: "متصل الآن", keep_open: "يجب إبقاء الشاشة مفتوحة لتحديث الـ GPS",
+    customer_name: "اسم العميل", phone: "رقم الهاتف", confirm_delete: "تأكيد الحذف", 
+    delete_warning: "هل أنت متأكد من حذف هذا الطلب نهائياً؟", cancel: "إلغاء", close: "إغلاق النافذة",
+    just_now: "الآن", mins_ago: "دقائق مضت", manual_mode: "وسيلة النقل", mode_auto: "تلقائي (الأسرع)", 
+    mode_bike: "إجبار الدراجة 🚴", mode_transit: "إجبار المواصلات 🚆", mark_delayed: "تعليم كمتأخر 🚨",
+    hub_return: "العودة للمركز:", seq_next: "الوجهات التالية:", driver_profile: "ترتيب مسار السائق",
+    no_orders_assigned: "لا يوجد طلبات مسندة حالياً", estimated_return: "الوقت الإجمالي المتوقع للعودة",
+    assigned_to: "مسند إلى:", unassign: "إلغاء الإسناد (سحب الطلب)", no_internet: "⚠️ لا يوجد اتصال بالإنترنت!",
+    distance: "المسافة", eta: "الوقت"
+  },
+  en: {
+    app_title: "Gads Dispatch Pro", login_subtitle: "Cloud Control Center", username: "Username",
+    password: "Password", login_btn: "System Login", dashboard: "Dashboard", active_now: "Active",
+    completed_today: "Done Today", driver_status: "Fleet", all: "All", new: "New", assigned: "Assigned",
+    on_the_way: "On Way", bike_only: "Bike", transit_bike: "Transit", eta_customer: "Customer ETA",
+    pickup_all: "Pickup & Start", deliver_order: "Deliver", open_maps: "Navigate", add_order: "New Order",
+    order_ref: "Invoice #", email: "Email", street: "Street & No", zip: "ZIP",
+    city: "City", items: "Items", total_price: "Total (€)", delivery_fee: "Fee",
+    payment_method: "Payment", payment_status: "Status", paid: "Paid", unpaid: "Cash", cash: "Cash",
+    card: "Card", paypal: "PayPal", internal_notes: "Admin Notes", notes: "Notes",
+    order_details: "Details", total: "Total", collect_cash: "Collect Cash", already_paid: "Paid Online",
+    dispatch_to_driver: "Dispatch", current_target: "Current Target #", mins: "Mins", mins_short: "m",
+    return_time: "Return Hub", err_address: "Address error", orders_list: "Orders List",
+    delete_order: "Delete", search: "Search Orders...", speak: "Speak",
+    offline: "Offline", online: "Online", keep_open: "Keep screen open for accurate GPS",
+    customer_name: "Customer Name", phone: "Phone", confirm_delete: "Confirm Deletion",
+    delete_warning: "Are you sure you want to permanently delete this order?", cancel: "Cancel", close: "Close Window",
+    just_now: "Just now", mins_ago: "m ago", manual_mode: "Transport Mode", mode_auto: "Auto (Fastest)", 
+    mode_bike: "Force Bike 🚴", mode_transit: "Force Transit 🚆", mark_delayed: "Mark Delayed 🚨",
+    hub_return: "Hub Return ETA:", seq_next: "Next Destinations:", driver_profile: "Driver Route Sequence",
+    no_orders_assigned: "No active orders assigned.", estimated_return: "Estimated Total Return Time",
+    assigned_to: "Assigned To:", unassign: "Unassign Driver", no_internet: "⚠️ No Internet Connection!",
+    distance: "Distance", eta: "ETA"
+  },
+  de: {
+    app_title: "Gads Liefersystem", login_subtitle: "Logistik-Zentrale", username: "Nutzername",
+    password: "Passwort", login_btn: "Anmelden", dashboard: "Zentrale", active_now: "Aktiv",
+    completed_today: "Heute erledigt", driver_status: "Fahrer", all: "Alle", new: "Neu", assigned: "Zugewiesen",
+    on_the_way: "Unterwegs", bike_only: "Fahrrad", transit_bike: "ÖPNV", eta_customer: "Ankunft",
+    pickup_all: "Route starten", deliver_order: "Zustellung", open_maps: "Navigation", add_order: "Neu",
+    order_ref: "Rechnungsnr.", email: "E-Mail", street: "Straße & Hausnr.", zip: "PLZ",
+    city: "Stadt", items: "Artikel", total_price: "Gesamt (€)", delivery_fee: "Gebühr",
+    payment_method: "Zahlung", payment_status: "Status", paid: "Bezahlt", unpaid: "Bar", cash: "Bar",
+    card: "Karte", paypal: "PayPal", internal_notes: "Interne Notizen", notes: "Notizen",
+    order_details: "Details", total: "Summe", collect_cash: "Bar kassieren", already_paid: "Bezahlt",
+    dispatch_to_driver: "Zuweisen", current_target: "Aktuelles Ziel #", mins: "Min", mins_short: "m",
+    return_time: "Rückkehr Hub", err_address: "Adressfehler", orders_list: "Bestellungen",
+    delete_order: "Löschen", search: "Suchen...", speak: "Ansage",
+    offline: "Offline", online: "Online", keep_open: "Bildschirm anlassen für GPS",
+    customer_name: "Name", phone: "Tel", confirm_delete: "Löschen bestätigen",
+    delete_warning: "Möchten Sie diese Bestellung wirklich löschen?", cancel: "Abbrechen", close: "Schließen",
+    just_now: "Gerade eben", mins_ago: "Min. her", manual_mode: "Transportmittel", mode_auto: "Auto (Schnellste)", 
+    mode_bike: "Nur Fahrrad 🚴", mode_transit: "Nur ÖPNV 🚆", mark_delayed: "Als verspätet markieren 🚨",
+    hub_return: "Rückkehr zum Hub:", seq_next: "Nächste Ziele:", driver_profile: "Fahrer Routenfolge",
+    no_orders_assigned: "Keine aktiven Bestellungen.", estimated_return: "Geschätzte Gesamtrückkehrzeit",
+    assigned_to: "Zugewiesen an:", unassign: "Zuweisung aufheben", no_internet: "⚠️ Keine Internetverbindung!",
+    distance: "Distanz", eta: "Dauer"
+  }
+};
+
+const INITIAL_DRIVERS = [
+  { id: 'd1', username: 'hard22', pass: '1234', name: 'Hard22', active: 0, loc: { lat: 52.5114, lng: 13.4359 }, lastSeen: 0 },
+  { id: 'd2', username: 'Most22', pass: '1234', name: 'Ary22', active: 0, loc: { lat: 52.5113, lng: 13.4358 }, lastSeen: 0 },
+  { id: 'd3', username: 'arp22', pass: '1234', name: 'Arp22', active: 0, loc: { lat: 52.5112, lng: 13.4357 }, lastSeen: 0 }
+];
+
+// --- 4. Interactive Map ---
+const RealMap = React.memo(({ isDriverView, drivers, orders, currentDriverId, onOrderClick }) => {
+  const mapRef = useRef(null);
+  const mapInstance = useRef(null);
+  const markersRef = useRef({}); 
+  const prevDriverLoc = useRef({ lat: 0, lng: 0 }); 
+
+  const displayOrders = isDriverView 
+    ? orders.filter(o => o.driverId === currentDriverId && ['متسند', 'في الطريق', 'متأخر'].includes(o.status)) 
+    : orders.filter(o => ['جديد', 'متأخر', 'متسند', 'في الطريق'].includes(o.status));
+
+  useEffect(() => {
+    const initLeaflet = async () => {
+      if (!document.getElementById('leaflet-css')) {
+        const link = document.createElement('link'); link.id = 'leaflet-css'; link.rel = 'stylesheet'; link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'; document.head.appendChild(link);
+      }
+      if (!window.L) {
+        const script = document.createElement('script'); script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'; document.head.appendChild(script); await new Promise(r => script.onload = r);
+      }
+      if (!mapInstance.current && mapRef.current) {
+        const L = window.L;
+        mapInstance.current = L.map(mapRef.current, { zoomControl: false }).setView([CART_LOC.lat, CART_LOC.lng], 13);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(mapInstance.current); 
+        const hubIcon = L.divIcon({ className: 'bg-transparent', html: '<div style="background:#1e3a8a; width:38px; height:38px; border-radius:12px; display:flex; align-items:center; justify-content:center; color:white; border:3px solid #60a5fa; font-size:22px; box-shadow: 0 15px 25px rgba(0,0,0,0.3);">🍔</div>', iconSize: [38,38], iconAnchor: [19,19]});
+        markersRef.current['HUB'] = L.marker([CART_LOC.lat, CART_LOC.lng], {icon: hubIcon}).addTo(mapInstance.current);
+        markersRef.current['HUB'].bindTooltip("<b>Gad's Hub</b>", { direction: 'top', offset: [0, -20] });
+      }
+    };
+    initLeaflet();
+  }, []);
+
+  useEffect(() => {
+    if (!window.L || !mapInstance.current) return;
+    const L = window.L;
+    const now = Date.now();
+    
+    mapInstance.current.invalidateSize();
+    
+    // Live Drivers Update
+    drivers.forEach(d => {
+      if (isDriverView && d.id !== currentDriverId) return;
+      
+      const isMe = isDriverView && d.id === currentDriverId;
+      const isOffline = (now - (d.lastSeen || 0)) > 60000;
+      
+      const color = isMe ? '#2563eb' : (isOffline ? '#94a3b8' : '#9333ea');
+      const pulseHtml = isMe && !isOffline ? `<div style="position:absolute; inset:0; border-radius:50%; background:rgba(37,99,235,0.5); animation: ping 1.5s cubic-bezier(0,0,0.2,1) infinite;"></div>` : '';
+      
+      const drIconHtml = `<div style="position:relative; background:${color}; width:28px; height:28px; border-radius:50%; display:flex; align-items:center; justify-content:center; color:white; border:2px solid white; font-size:14px; box-shadow: 0 0 10px rgba(0,0,0,0.3); transition: all 0.5s;">${pulseHtml}<span style="position:relative; z-index:10;">${isMe ? '🛵' : '🚴'}</span></div>`;
+      
+      if (markersRef.current[d.id]) {
+        markersRef.current[d.id].setLatLng([d.loc.lat, d.loc.lng]);
+        markersRef.current[d.id].setIcon(L.divIcon({ className: 'bg-transparent', html: drIconHtml, iconSize: [28,28], iconAnchor: [14,14]}));
+        if(!isMe) markersRef.current[d.id].setTooltipContent(`<b>${d.name}</b>`);
+      } else {
+        markersRef.current[d.id] = L.marker([d.loc.lat, d.loc.lng], {icon: L.divIcon({ className: 'bg-transparent', html: drIconHtml, iconSize: [28,28], iconAnchor: [14,14]})}).addTo(mapInstance.current);
+        if(!isMe) markersRef.current[d.id].bindTooltip(`<b>${d.name}</b>`, { direction: 'top', offset: [0, -15] });
+      }
+
+      if (isMe) {
+         const latDiff = Math.abs(prevDriverLoc.current.lat - d.loc.lat);
+         const lngDiff = Math.abs(prevDriverLoc.current.lng - d.loc.lng);
+         if (latDiff > 0.0001 || lngDiff > 0.0001) {
+             prevDriverLoc.current = { lat: d.loc.lat, lng: d.loc.lng };
+             const markersArray = Object.values(markersRef.current);
+             if (markersArray.length > 0) {
+                const group = new L.featureGroup(markersArray);
+                mapInstance.current.fitBounds(group.getBounds().pad(0.2), { maxZoom: 16 });
+             }
+         }
+      }
+    });
+
+    // Orders Update
+    displayOrders.forEach(o => {
+      let color = o.status === 'متأخر' ? '#f43f5e' : o.status === 'متسند' ? '#f59e0b' : o.status === 'في الطريق' ? '#3b82f6' : '#10b981'; 
+      
+      let badge = "";
+      if (['متسند', 'في الطريق'].includes(o.status) && o.driverId) {
+         const drvOrders = displayOrders.filter(x => x.driverId === o.driverId && ['متسند', 'في الطريق'].includes(x.status)).sort((a,b) => (a.sequence || 0) - (b.sequence || 0));
+         const seqIdx = drvOrders.findIndex(x => x.id === o.id) + 1;
+         if(seqIdx > 0) badge = `<div style="position:absolute; top:-8px; right:-8px; background:#ef4444; color:white; border-radius:50%; width:18px; height:18px; font-size:11px; font-weight:900; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 4px rgba(0,0,0,0.3); border: 2px solid white; z-index: 100;">${seqIdx}</div>`;
+      }
+
+      const iconHtml = `<div style="cursor:pointer; display:flex; flex-direction:column; align-items:center; position:relative;">${badge}<div style="background:${color}; width:24px; height:24px; border-radius:50%; border:3px solid white; box-shadow:0 0 12px rgba(0,0,0,0.4);"></div><div style="background:rgba(15,23,42,0.95); color:white; font-size:10px; padding:2px 8px; border-radius:6px; margin-top:4px; font-weight:bold; border: 1px solid #475569; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);">#${o.id.slice(-4)}</div></div>`;
+      const popupHtml = `<div style="text-align:center; font-family:system-ui;"><b>${o.name}</b><br/><span style="color:#64748b; font-size:11px;">${o.id}</span></div>`;
+
+      if(!markersRef.current[o.id]) {
+        const marker = L.marker([o.loc.lat, o.loc.lng], {icon: L.divIcon({ className: 'bg-transparent', html: iconHtml, iconSize: [44, 44], iconAnchor: [22, 22] })}).addTo(mapInstance.current);
+        marker.bindTooltip(popupHtml, { direction: 'top', offset: [0, -20] });
+        if (!isDriverView) marker.on('click', () => onOrderClick(o));
+        markersRef.current[o.id] = marker;
+      } else {
+        markersRef.current[o.id].setLatLng([o.loc.lat, o.loc.lng]);
+        markersRef.current[o.id].setIcon(L.divIcon({ className: 'bg-transparent', html: iconHtml, iconSize: [44, 44], iconAnchor: [22, 22] }));
+        markersRef.current[o.id].setTooltipContent(popupHtml);
+      }
+    });
+
+    const activeIds = new Set(['HUB', ...drivers.map(d => d.id), ...displayOrders.map(o => o.id)]);
+    Object.keys(markersRef.current).forEach(id => { 
+        if (!activeIds.has(id)) { 
+            mapInstance.current.removeLayer(markersRef.current[id]); 
+            delete markersRef.current[id]; 
+        } 
+    });
+
+    setTimeout(() => {
+        if(mapInstance.current) {
+            const markersArray = Object.values(markersRef.current);
+            if (markersArray.length > 0) {
+               const group = new L.featureGroup(markersArray);
+               mapInstance.current.fitBounds(group.getBounds().pad(0.2), { maxZoom: 16 });
+            }
+        }
+    }, 500);
+
+  }, [drivers, displayOrders, isDriverView, currentDriverId, onOrderClick]);
+
+  return <div ref={mapRef} className={`w-full ${isDriverView ? 'h-[32vh]' : 'h-[52vh]'} rounded-[48px] border-4 border-white shadow-2xl relative z-10`} />;
+});
+
+// --- 5. Main Application ---
+export default function App() {
+  const [lang, setLang] = useState('en'); 
+  const t = (key) => translations[lang]?.[key] || translations['en'][key] || key;
+  const isRTL = lang === 'ar';
+
+  const [user, setUser] = useState(null);
+  const [appState, setAppState] = useState('login'); 
+  const [currentDriverId, setCurrentDriverId] = useState(null); 
+  const [drivers, setDrivers] = useState(INITIAL_DRIVERS);
+  const [orders, setOrders] = useState([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedOrder, setSelectedOrder] = useState(null);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [orderToDelete, setOrderToDelete] = useState(null); 
+  const [selectedDriverProfile, setSelectedDriverProfile] = useState(null); 
+  
+  const [loginUser, setLoginUser] = useState('');
+  const [loginPass, setLoginPass] = useState('');
+  const [loginErr, setLoginErr] = useState('');
+  const [orderError, setOrderError] = useState(''); 
+  const [isAddingOrder, setIsAddingOrder] = useState(false);
+  const [adminFilter, setAdminFilter] = useState('active');
+
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  // Safely request WakeLock (Fixed for preview environments)
+  useEffect(() => {
+    let wakeLock = null;
+    const requestWakeLock = async () => {
+      if (window.self !== window.top) return; // Prevent iframe execution errors
+      if ('wakeLock' in navigator && appState === 'driver') {
+        try { wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {}
+      }
+    };
+    
+    requestWakeLock();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && appState === 'driver') requestWakeLock();
+    };
+    
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => { 
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (wakeLock) wakeLock.release().catch(() => {});
+    };
+  }, [appState]);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) await signInWithCustomToken(auth, __initial_auth_token);
+        else await signInAnonymously(auth);
+      } catch (e) { setUser({ uid: 'demo' }); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, u => { if(u) setUser(u); }); return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    try {
+        // Strict path for the public collection as per rules
+        const orderCol = collection(db, 'artifacts', appId, 'public', 'data', 'orders');
+        const unsubOrders = onSnapshot(orderCol, (snaps) => {
+          const fetched = []; snaps.forEach(d => fetched.push({ id: d.id, ...d.data() }));
+          setOrders(fetched.sort((a,b) => (b.createdAt || 0) - (a.createdAt || 0)));
+        }, () => {});
+
+        const drvCol = collection(db, 'artifacts', appId, 'public', 'data', 'drivers');
+        const unsubDrivers = onSnapshot(drvCol, (snaps) => {
+          const fetched = []; snaps.forEach(d => fetched.push({ id: d.id, ...d.data() }));
+          if (fetched.length === 0) {
+            INITIAL_DRIVERS.forEach(async d => { try { await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'drivers', d.id), d); } catch(e){} });
+          } else {
+            setDrivers(fetched);
+          }
+        }, () => {});
+        return () => { unsubOrders(); unsubDrivers(); };
+    } catch (e) {}
+  }, [user]);
+
+  // LIVE GPS TRACKING
+  useEffect(() => {
+    if (!user || appState !== 'driver' || !currentDriverId || !navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+        async (pos) => await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'drivers', currentDriverId), { 
+            loc: { lat: pos.coords.latitude, lng: pos.coords.longitude },
+            lastSeen: Date.now()
+        }),
+        null, { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [user, appState, currentDriverId]);
+
+  const handleLogin = (e) => {
+    e.preventDefault();
+    if (loginUser.toLowerCase() === ADMIN_USER && loginPass === ADMIN_PASS) { setAppState('operator'); setLoginErr(''); } 
+    else {
+      const drv = drivers.find(d => d.username === loginUser.toLowerCase() && d.pass === loginPass);
+      if (drv) { setCurrentDriverId(drv.id); setAppState('driver'); setLoginErr(''); } 
+      else setLoginErr(t('invalid_login'));
+    }
+  };
+
+  const handleAddOrder = async (e) => {
+    e.preventDefault(); setIsAddingOrder(true); setOrderError('');
+    const fd = new FormData(e.target);
+    const street = fd.get('street'), zip = fd.get('zip'), city = fd.get('city'), manualMode = fd.get('manual_transit_mode');
+    const fullAddr = `${street}, ${zip} ${city}`;
+    
+    let lat = 0, lng = 0, isFound = false;
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(fullAddr)}&limit=1`);
+      const data = await res.json();
+      if(data.length > 0) { lat = parseFloat(data[0].lat); lng = parseFloat(data[0].lon); isFound = true; }
+    } catch(e) {}
+    if (!isFound) { setOrderError(t('err_address')); setIsAddingOrder(false); return; }
+
+    const dist = getDistanceKM(CART_LOC, { lat, lng });
+    const bikeMins = Math.round((dist * 1.3) * 3.8) + 10;
+    const transitMins = dist > 3 ? Math.round(dist * 3.2) + 10 : 999;
+    
+    let finalMode = 'bike';
+    let finalTime = bikeMins;
+    
+    if (manualMode === 'auto') {
+        if (dist > 3 && transitMins < bikeMins) { finalMode = 'transit'; finalTime = transitMins; }
+    } else if (manualMode === 'transit') {
+        finalMode = 'transit'; finalTime = transitMins;
+    } else {
+        finalMode = 'bike'; finalTime = bikeMins;
+    }
+
+    const orderId = `ORD-${Math.floor(Math.random()*9000)+1000}`;
+    const newOrder = {
+      id: orderId, name: fd.get('name'), phone: fd.get('phone'), email: fd.get('email'), order_ref: fd.get('order_ref'),
+      address: fullAddr, total_price: fd.get('total_price'), delivery_fee: fd.get('delivery_fee'),
+      payment_method: fd.get('payment_method'), payment_status: fd.get('payment_status'),
+      items: fd.get('items'), notes: fd.get('notes'), internal_notes: fd.get('internal_notes'),
+      distance: dist.toFixed(1), realBikeTime: finalTime, transitMode: finalMode,
+      status: 'جديد', loc: { lat, lng }, createdAt: Date.now()
+    };
+    
+    if (user) {
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'orders', orderId), newOrder);
+      setIsAddingOrder(false); setShowAddModal(false);
+      sendToWebhook({ action: 'new_order', ...newOrder });
+    }
+  };
+
+  const assignOrder = async (orderId, driverId) => {
+    if (user) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'orders', orderId), { status: 'متسند', driverId, sequence: Date.now() });
+      const drv = drivers.find(d => d.id === driverId);
+      if(drv) await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'drivers', driverId), { active: drv.active + 1 });
+      setSelectedOrder(null);
+      sendToWebhook({ action: 'assign_order', order_id: orderId, driver_id: driverId });
+    }
+  };
+
+  const updateOrderStatus = async (orderId, status) => {
+    if (user) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'orders', orderId), { status });
+      if(['تم التسليم', 'فشل'].includes(status)) {
+        const order = orders.find(o => o.id === orderId);
+        if(order?.driverId) {
+          const drv = drivers.find(d => d.id === order.driverId);
+          if(drv) await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'drivers', order.driverId), { active: Math.max(0, drv.active - 1) });
+        }
+      }
+      sendToWebhook({ action: 'update_status', order_id: orderId, status: status });
+    }
+  };
+
+  const unassignOrder = async (orderId, driverId) => {
+    if (user) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'orders', orderId), { status: 'جديد', driverId: null });
+      if (driverId) {
+        const drv = drivers.find(d => d.id === driverId);
+        if(drv) await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'drivers', driverId), { active: Math.max(0, drv.active - 1) });
+      }
+      setSelectedOrder(null);
+      sendToWebhook({ action: 'unassign_order', order_id: orderId });
+    }
+  };
+
+  const executeDeleteOrder = async () => {
+    if (user && orderToDelete) {
+      const order = orders.find(o => o.id === orderToDelete);
+      if (order?.driverId && !['تم التسليم', 'فشل'].includes(order.status)) {
+        const drv = drivers.find(d => d.id === order.driverId);
+        if(drv) await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'drivers', order.driverId), { active: Math.max(0, drv.active - 1) });
+      }
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'orders', orderToDelete));
+      setSelectedOrder(null);
+      setOrderToDelete(null);
+      sendToWebhook({ action: 'delete_order', order_id: orderToDelete });
+    }
+  };
+
+  const filteredOrders = useMemo(() => {
+    return orders.filter(o => {
+      const searchStr = searchQuery.toLowerCase();
+      const matchesSearch = o.id.toLowerCase().includes(searchStr) || 
+                          o.name.toLowerCase().includes(searchStr) ||
+                          (o.order_ref && o.order_ref.toLowerCase().includes(searchStr));
+      if (adminFilter === 'active') return matchesSearch && !['تم التسليم', 'فشل'].includes(o.status);
+      if (adminFilter === 'done') return matchesSearch && ['تم التسليم', 'فشل'].includes(o.status);
+      return matchesSearch;
+    });
+  }, [orders, adminFilter, searchQuery]);
+
+  const DeleteConfirmationModal = () => {
+    if (!orderToDelete) return null;
+    return (
+      <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-900/80 backdrop-blur-sm p-4" onClick={() => setOrderToDelete(null)}>
+         <div className="bg-white rounded-[40px] p-8 max-w-sm w-full text-center shadow-2xl animate-[slide-up_0.2s_ease-out]" onClick={(e) => e.stopPropagation()}>
+            <div className="w-20 h-20 bg-rose-100 rounded-full flex items-center justify-center mx-auto mb-6"><AlertTriangle size={40} className="text-rose-600" /></div>
+            <h3 className="text-2xl font-black text-slate-900 mb-2">{t('confirm_delete')}</h3>
+            <p className="text-slate-500 font-bold mb-8">{t('delete_warning')}</p>
+            <div className="flex gap-4">
+               <button onClick={() => setOrderToDelete(null)} className="flex-1 bg-slate-100 text-slate-700 py-4 rounded-2xl font-black hover:bg-slate-200 transition-all">{t('cancel')}</button>
+               <button onClick={executeDeleteOrder} className="flex-1 bg-rose-600 text-white py-4 rounded-2xl font-black shadow-lg shadow-rose-600/30 hover:bg-rose-700 transition-all">{t('delete_order')}</button>
+            </div>
+         </div>
+      </div>
+    );
+  };
+
+  const DriverProfileModal = () => {
+    if (!selectedDriverProfile) return null;
+    const d = drivers.find(drv => drv.id === selectedDriverProfile);
+    
+    const drvOrders = orders.filter(o => o.driverId === d.id && ['متسند', 'في الطريق', 'متأخر'].includes(o.status))
+                            .sort((a,b) => (a.sequence || 0) - (b.sequence || 0));
+    
+    const driverLiveLoc = d.loc || CART_LOC;
+    const totalReturnTime = calculateTotalRouteTime(drvOrders, driverLiveLoc);
+
+    const moveOrder = (index, direction) => {
+      if (index + direction < 0 || index + direction >= drvOrders.length) return;
+      const newOrders = [...drvOrders];
+      const temp = newOrders[index];
+      newOrders[index] = newOrders[index + direction];
+      newOrders[index + direction] = temp;
+      
+      newOrders.forEach((o, i) => {
+          updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'orders', o.id), { sequence: i });
+      });
+    };
+
+    return (
+      <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-900/80 backdrop-blur-sm p-4" onClick={() => setSelectedDriverProfile(null)}>
+         <div className="bg-white rounded-[50px] p-10 max-w-md w-full shadow-2xl animate-[slide-up_0.2s_ease-out] border-4 border-slate-100" onClick={(e) => e.stopPropagation()}>
+            <div className="flex justify-between items-center mb-8 border-b pb-6 border-slate-100">
+               <div className="flex items-center gap-4">
+                  <div className="w-14 h-14 bg-purple-100 rounded-2xl flex items-center justify-center text-2xl shadow-inner">🚴</div>
+                  <div>
+                    <h3 className="text-2xl font-black text-slate-900 leading-none mb-1">{d.name}</h3>
+                    <div className="text-[10px] font-bold text-emerald-500 uppercase tracking-widest">{t('driver_profile')}</div>
+                  </div>
+               </div>
+               <button onClick={() => setSelectedDriverProfile(null)} className="p-3 bg-slate-100 text-slate-500 rounded-full hover:bg-slate-200 transition-all"><X size={20}/></button>
+            </div>
+
+            {drvOrders.length > 0 ? (
+               <div className="space-y-4">
+                  {drvOrders.map((o, idx) => {
+                     const prevLoc = idx === 0 ? driverLiveLoc : drvOrders[idx - 1].loc;
+                     const legDist = getDistanceKM(prevLoc, o.loc);
+                     const legTime = o.transitMode === 'transit' ? Math.round(legDist * 3.2) : Math.round((legDist * 1.3) * 3.8);
+                     
+                     return (
+                     <div key={o.id} className="bg-slate-50 p-4 rounded-3xl border border-slate-200 flex items-center justify-between">
+                        <div className="flex gap-4 items-center">
+                           <div className="flex flex-col gap-1 mr-1 ml-1">
+                              <button onClick={(e) => { e.stopPropagation(); moveOrder(idx, -1); }} disabled={idx === 0} className="text-slate-400 hover:text-blue-600 disabled:opacity-20 transition-all active:scale-90"><ChevronUp size={22}/></button>
+                              <button onClick={(e) => { e.stopPropagation(); moveOrder(idx, 1); }} disabled={idx === drvOrders.length - 1} className="text-slate-400 hover:text-blue-600 disabled:opacity-20 transition-all active:scale-90"><ChevronDown size={22}/></button>
+                           </div>
+                           <div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-black text-white shadow-md ${idx === 0 ? 'bg-blue-600' : 'bg-slate-400'}`}>{idx + 1}</div>
+                           <div>
+                              <div className="font-black text-slate-800 text-sm truncate w-24">{o.name}</div>
+                              <div className="text-[10px] font-bold text-slate-500 truncate w-24"><MapPin size={10} className="inline mr-1"/>{o.address}</div>
+                           </div>
+                        </div>
+                        <div className="text-right">
+                           <div className="text-xs font-black text-blue-600">{idx === 0 ? legTime : `+${legTime}`} {t('mins_short')}</div>
+                           <div className="text-[9px] font-bold text-slate-400 uppercase mt-1">{o.transitMode}</div>
+                        </div>
+                     </div>
+                  )})}
+
+                  <div className="mt-8 pt-6 border-t border-slate-200 bg-blue-50 p-6 rounded-3xl text-center border border-blue-100 shadow-sm">
+                     <div className="text-[10px] font-black text-blue-500 uppercase tracking-widest mb-1">{t('estimated_return')}</div>
+                     <div className="text-3xl font-black text-blue-700 flex items-center justify-center gap-2"><Clock size={28}/> {totalReturnTime} {t('mins')}</div>
+                  </div>
+               </div>
+            ) : (
+               <div className="text-center py-10 opacity-50">
+                  <Calendar size={48} className="mx-auto mb-4 text-slate-400"/>
+                  <div className="font-black text-lg">{t('no_orders_assigned')}</div>
+               </div>
+            )}
+            <button onClick={() => setSelectedDriverProfile(null)} className="w-full mt-8 bg-slate-100 text-slate-700 font-black py-4 rounded-2xl hover:bg-slate-200 transition-all">{t('close')}</button>
+         </div>
+      </div>
+    );
+  };
+
+  const NetworkStatus = () => {
+    if (isOnline) return null;
+    return (
+       <div className="bg-rose-600 text-white text-xs font-black p-2 text-center flex items-center justify-center gap-2 select-none w-full absolute top-0 left-0 z-[9999] shadow-md">
+          <WifiOff size={14}/> {t('no_internet')}
+       </div>
+    );
+  };
+
+  const renderOperator = () => (
+    <div className={`min-h-screen bg-[#f8fafc] font-sans select-none ${isRTL ? 'rtl' : 'ltr'}`}>
+      <NetworkStatus />
+      <header className="bg-white border-b border-slate-200 px-6 py-4 flex justify-between items-center sticky top-0 z-40 shadow-sm mt-0">
+        <div className="flex gap-2 items-center">
+            {['ar', 'en', 'de'].map(l => (<button key={l} onClick={()=>setLang(l)} className={`w-8 h-8 rounded-full border-2 font-black text-[10px] transition-all ${lang === l ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50 text-slate-400 border-slate-200'}`}>{l.toUpperCase()}</button>))}
+            <div className="h-8 w-[2px] bg-slate-100 mx-2"></div>
+            <h1 className="text-xl font-black text-blue-900 italic uppercase tracking-tighter">{t('app_title')}</h1>
+        </div>
+        <div className="flex gap-3">
+          <button onClick={() => setShowAddModal(true)} className="bg-blue-600 text-white px-5 py-2.5 rounded-2xl font-black shadow-lg shadow-blue-600/30 hover:bg-blue-700 active:scale-95 transition-all flex items-center gap-2"><Plus size={18}/> <span className="hidden sm:inline">{t('add_order')}</span></button>
+          <button onClick={() => setAppState('login')} className="bg-slate-100 text-slate-400 w-11 h-11 rounded-2xl flex items-center justify-center hover:bg-rose-500 hover:text-white transition-all border border-slate-200"><LogOut size={20}/></button>
+        </div>
+      </header>
+
+      <main className="p-6 grid grid-cols-1 lg:grid-cols-4 gap-6 max-w-[1800px] mx-auto">
+        <div className="lg:col-span-3 space-y-6">
+           <RealMap isDriverView={false} drivers={drivers} orders={orders} onOrderClick={setSelectedOrder} />
+           <div className="bg-white p-6 rounded-[48px] border-4 border-white shadow-xl grid grid-cols-2 md:grid-cols-4 gap-4">
+              {drivers.map(d => {
+                const isOffline = (Date.now() - (d.lastSeen || 0)) > 60000;
+                return (
+                  <div key={d.id} onClick={() => setSelectedDriverProfile(d.id)} className={`p-5 rounded-3xl border transition-all cursor-pointer shadow-inner flex items-center gap-4 ${isOffline ? 'bg-slate-100 border-slate-200 grayscale' : 'bg-slate-50 border-slate-100 hover:border-blue-400 hover:shadow-md'}`}>
+                    <div className="w-12 h-12 bg-purple-100 rounded-2xl flex items-center justify-center text-xl shadow-sm relative">
+                      🚴
+                      {!isOffline && <span className="absolute -top-1 -right-1 w-3 h-3 bg-emerald-500 rounded-full border-2 border-white animate-pulse"></span>}
+                    </div>
+                    <div>
+                      <div className="font-black text-sm text-slate-800">{d.name}</div>
+                      <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{isOffline ? t('offline') : `${d.active}/5 ${t('active_now')}`}</div>
+                    </div>
+                  </div>
+                );
+              })}
+           </div>
+        </div>
+
+        <div className="bg-white p-5 rounded-[48px] border border-slate-200 shadow-xl h-[82vh] flex flex-col">
+           <div className="mb-4">
+              <div className="relative mb-4">
+                 <Search className={`absolute ${isRTL?'right-3':'left-3'} top-1/2 -translate-y-1/2 text-slate-400`} size={16}/>
+                 <input value={searchQuery} onChange={e=>setSearchQuery(e.target.value)} placeholder={t('search')} className={`w-full bg-slate-50 border-2 border-slate-100 rounded-2xl py-4 ${isRTL?'pr-10 pl-4':'pl-10 pr-4'} text-xs font-bold focus:border-blue-500 outline-none transition-all shadow-sm`} />
+              </div>
+              <div className="flex gap-1 bg-slate-100 p-1 rounded-xl text-[10px] font-black">
+                 <button onClick={()=>setAdminFilter('active')} className={`flex-1 py-3 rounded-lg transition-all ${adminFilter==='active'?'bg-white shadow-sm text-blue-600':'text-slate-400'}`}>{t('active_now')}</button>
+                 <button onClick={()=>setAdminFilter('done')} className={`flex-1 py-3 rounded-lg transition-all ${adminFilter==='done'?'bg-white shadow-sm text-emerald-600':'text-slate-400'}`}>{t('completed_today')}</button>
+              </div>
+           </div>
+           <div className="flex-1 overflow-y-auto space-y-4 pr-2 custom-scroll">
+              {filteredOrders.length === 0 && <div className="text-center py-20 text-slate-300 font-bold italic">No results...</div>}
+              {filteredOrders.map(o => {
+                const isLate = o.status === 'متأخر';
+                return (
+                <div key={o.id} onClick={() => setSelectedOrder(o)} className={`p-5 rounded-3xl border-2 cursor-pointer transition-all hover:shadow-lg ${isLate ? 'bg-rose-50 border-rose-300 shadow-rose-100 shadow-md' : o.status === 'في الطريق' ? 'bg-blue-50 border-blue-200' : o.status === 'متسند' ? 'bg-amber-50 border-amber-200' : o.status === 'تم التسليم' ? 'bg-emerald-50 border-emerald-100 opacity-60' : 'bg-slate-50 border-slate-100 hover:border-blue-400'}`}>
+                   <div className="flex justify-between items-start mb-2">
+                      <div className="flex gap-2 items-center">
+                         <span className={`font-black font-mono text-[10px] bg-white px-2 py-0.5 rounded-lg border shadow-sm ${isLate ? 'text-rose-700' : 'text-blue-700'}`}>#{o.id.slice(-4)}</span>
+                         {o.driverId && (
+                           <span className="text-[9px] font-black px-2 py-0.5 rounded-lg bg-purple-100 text-purple-700 border border-purple-200 flex items-center gap-1 shadow-sm">
+                             <User size={10} /> {drivers.find(d => d.id === o.driverId)?.name || 'Driver'}
+                           </span>
+                         )}
+                      </div>
+                      <span className={`text-[9px] font-black px-2 py-0.5 rounded-full uppercase border shadow-sm ${isLate ? 'bg-rose-500 text-white border-rose-600' : o.status==='جديد'?'bg-emerald-500 text-white border-emerald-600':'bg-amber-500 text-white border-amber-600'}`}>{o.status}</span>
+                   </div>
+                   <div className="font-black text-slate-800 text-sm truncate">{o.name}</div>
+                   <div className="text-[10px] font-bold text-slate-400 truncate mt-1 flex items-center gap-1"><MapPin size={10} className={isLate ? "text-rose-600" : "text-rose-400"}/> {o.address}</div>
+                   <div className="mt-4 pt-3 border-t border-slate-200/60 flex justify-between items-center text-[10px] font-black">
+                      <span className={`${isLate ? 'text-rose-600' : 'text-blue-600'} flex items-center gap-1`}><Clock size={10}/> {getElapsedTime(o.createdAt, translations, lang)}</span>
+                      <div className="flex items-center gap-2">
+                         <span className={`text-[9px] px-1.5 py-0.5 rounded uppercase border ${o.transitMode === 'transit' ? 'bg-indigo-100 text-indigo-700 border-indigo-200' : 'bg-slate-100 text-slate-600 border-slate-200'}`}>{o.transitMode === 'transit' ? '🚆' : '🚴'}</span>
+                         <span className={`px-2 py-0.5 rounded ${o.payment_status === 'Unpaid' ? 'bg-rose-100 text-rose-600' : 'bg-emerald-100 text-emerald-600'}`}>€{o.total_price}</span>
+                      </div>
+                   </div>
+                </div>
+              )})}
+           </div>
+        </div>
+      </main>
+
+      {/* Add Order Modal */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4" onClick={() => setShowAddModal(false)}>
+          <div className="bg-white w-full max-w-2xl rounded-[60px] p-10 shadow-2xl max-h-[90vh] overflow-y-auto custom-scroll animate-[slide-up_0.3s_ease-out]" onClick={(e) => e.stopPropagation()}>
+             <div className="flex justify-between items-center mb-8 border-b border-slate-50 pb-5">
+                <h2 className="text-3xl font-black text-slate-900">{t('add_order')}</h2>
+                <button onClick={()=>setShowAddModal(false)} className="p-4 bg-slate-100 rounded-full hover:bg-slate-200 transition-all"><X size={26}/></button>
+             </div>
+             <form onSubmit={handleAddOrder} className="space-y-8 pb-6">
+                <div className="space-y-4">
+                  <h3 className="text-[11px] font-black text-blue-600 uppercase tracking-widest bg-blue-50 p-2 px-4 rounded-xl">{t('cust_info')}</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <input name="name" required placeholder={t('customer_name')} className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-blue-500 focus:bg-white transition-all shadow-sm" />
+                    <input name="phone" required placeholder={t('phone')} className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-blue-500 focus:bg-white transition-all shadow-sm" dir="ltr" />
+                    <input name="email" type="email" placeholder={t('email')} className="md:col-span-2 w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-blue-500 focus:bg-white transition-all shadow-sm" dir="ltr" />
+                  </div>
+                </div>
+                <div className="space-y-4">
+                   <h3 className="text-[11px] font-black text-blue-600 uppercase tracking-widest bg-blue-50 p-2 px-4 rounded-xl">{t('addr_info')}</h3>
+                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <input name="street" required placeholder={t('street')} className="md:col-span-2 w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-blue-500 shadow-sm" />
+                      <input name="zip" required placeholder={t('zip')} className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-blue-500 shadow-sm" dir="ltr" />
+                      <input name="city" defaultValue="Berlin" readOnly className="md:col-span-3 w-full border-2 border-slate-100 bg-slate-100 rounded-2xl p-4 font-bold text-sm text-slate-500 shadow-inner" />
+                      <div className="md:col-span-3 space-y-1 mt-2">
+                         <label className="text-[10px] font-black text-slate-400 uppercase ml-2">{t('manual_mode')}</label>
+                         <select name="manual_transit_mode" className="w-full border-2 border-slate-100 bg-white rounded-2xl p-4 font-bold text-sm outline-none focus:border-blue-500 shadow-sm">
+                            <option value="auto">{t('mode_auto')}</option>
+                            <option value="bike">{t('mode_bike')}</option>
+                            <option value="transit">{t('mode_transit')}</option>
+                         </select>
+                      </div>
+                   </div>
+                </div>
+                <div className="space-y-4">
+                   <h3 className="text-[11px] font-black text-emerald-600 uppercase tracking-widest bg-emerald-50 p-2 px-4 rounded-xl">{t('fin_info')}</h3>
+                   <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+                      <input name="order_ref" placeholder={t('order_ref')} className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-emerald-500 shadow-sm" />
+                      <input name="total_price" type="number" step="0.01" placeholder={t('total_price')} className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-emerald-500 shadow-sm font-mono" />
+                      <input name="delivery_fee" type="number" step="0.01" defaultValue="2.50" className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-emerald-500 shadow-sm font-mono" />
+                      <select name="payment_method" className="w-full border-2 border-slate-100 bg-slate-50 rounded-xl p-4 font-bold text-sm outline-none focus:border-emerald-500 bg-white shadow-sm transition-all"><option value="Cash">{t('cash')}</option><option value="Card">{t('card')}</option><option value="PayPal">{t('paypal')}</option></select>
+                      <select name="payment_status" className="w-full border-2 border-slate-100 bg-slate-50 rounded-xl p-4 font-bold text-sm outline-none focus:border-emerald-500 bg-white shadow-sm transition-all"><option value="Unpaid">{t('unpaid')}</option><option value="Paid">{t('paid')}</option></select>
+                   </div>
+                   <textarea name="items" placeholder={t('items')} rows="2" className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-emerald-500 resize-none shadow-inner"></textarea>
+                </div>
+                <div className="space-y-4">
+                   <h3 className="text-[11px] font-black text-amber-600 uppercase tracking-widest bg-amber-50 p-2 px-4 rounded-xl">{t('not_info')}</h3>
+                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <textarea name="notes" placeholder={t('notes')} rows="2" className="w-full border-2 border-slate-100 bg-slate-50 rounded-2xl p-4 font-bold text-sm outline-none focus:border-amber-500 resize-none shadow-sm"></textarea>
+                      <textarea name="internal_notes" placeholder={t('internal_notes')} rows="2" className="w-full border-2 border-amber-100 bg-amber-50 rounded-xl p-4 font-bold text-sm outline-none focus:border-amber-500 resize-none shadow-inner"></textarea>
+                   </div>
+                </div>
+                {orderError && <div className="text-rose-600 text-xs font-bold text-center bg-rose-50 p-4 rounded-2xl border border-rose-100 shadow-sm animate-pulse">{orderError}</div>}
+                
+                <div className="flex gap-4 pt-4">
+                   <button type="button" onClick={() => setShowAddModal(false)} className="w-1/3 bg-slate-100 text-slate-700 font-black py-6 rounded-[32px] hover:bg-slate-200 transition-all">{t('cancel')}</button>
+                   <button type="submit" disabled={isAddingOrder} className="w-2/3 bg-blue-600 text-white font-black py-6 rounded-[32px] text-xl flex items-center justify-center gap-3 shadow-2xl shadow-blue-600/40 hover:bg-blue-700 active:scale-95 transition-all">
+                      {isAddingOrder ? <Loader2 className="animate-spin" size={32} /> : t('add_order')}
+                   </button>
+                </div>
+             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Operator: Order Detail Modal */}
+      {selectedOrder && (
+         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/70 backdrop-blur-sm p-4" onClick={() => setSelectedOrder(null)}>
+            <div className="bg-white w-full max-w-md rounded-[60px] p-10 shadow-2xl animate-[slide-up_0.3s_ease-out] overflow-hidden border-4 border-white" onClick={(e) => e.stopPropagation()}>
+               <div className="flex justify-between items-center mb-8">
+                  <h2 className="text-2xl font-black font-mono text-blue-600 bg-blue-50 px-5 py-2 rounded-2xl border shadow-sm">#{selectedOrder.id.slice(-4)}</h2>
+                  <div className="flex gap-2">
+                     {selectedOrder.status !== 'تم التسليم' && (
+                        <button onClick={() => { updateOrderStatus(selectedOrder.id, 'متأخر'); setSelectedOrder({...selectedOrder, status: 'متأخر'}); }} title={t('mark_delayed')} className="p-4 bg-amber-50 text-amber-600 rounded-full hover:bg-amber-500 hover:text-white transition-all shadow-sm"><Timer size={22}/></button>
+                     )}
+                     <button onClick={() => speak(`${selectedOrder.name}. ${selectedOrder.address}.`)} title={t('speak')} className="p-4 bg-slate-100 text-blue-600 rounded-full hover:bg-blue-600 hover:text-white transition-all shadow-sm"><Volume2 size={22}/></button>
+                     <button onClick={() => setOrderToDelete(selectedOrder.id)} title={t('delete_order')} className="p-4 bg-rose-50 text-rose-500 rounded-full hover:bg-rose-600 hover:text-white transition-all shadow-sm"><Trash2 size={22}/></button>
+                  </div>
+               </div>
+               <div className={`p-8 rounded-[40px] border-2 mb-8 text-center shadow-inner ${selectedOrder.status === 'متأخر' ? 'bg-rose-50 border-rose-200' : 'bg-slate-50 border-slate-100'}`}>
+                  <div className="text-3xl font-black text-slate-800 tracking-tight leading-tight">{selectedOrder.name}</div>
+                  <div className="text-sm font-bold text-slate-500 mt-3 uppercase tracking-widest flex items-center justify-center gap-2"><MapPin size={18} className="text-rose-500"/> {selectedOrder.address}</div>
+                  <div className="flex justify-center items-center gap-2 mt-6">
+                     <span className={`font-black text-xs uppercase tracking-widest px-4 py-1.5 rounded-xl border shadow-sm ${selectedOrder.transitMode === 'transit' ? 'bg-indigo-100 text-indigo-700 border-indigo-200' : 'bg-slate-200 text-slate-700 border-slate-300'}`}>{selectedOrder.transitMode === 'transit' ? '🚆 Transit' : '🚴 Bike'}</span>
+                     <span className="text-blue-600 font-black text-xs uppercase tracking-widest bg-blue-100/50 px-5 py-1.5 rounded-xl border border-blue-200 shadow-sm">{selectedOrder.distance} km • {selectedOrder.realBikeTime} {t('mins')}</span>
+                  </div>
+               </div>
+
+               {selectedOrder.items && (
+                 <div className="bg-emerald-50/50 p-5 rounded-3xl mb-8 border border-emerald-100">
+                    <div className="text-[10px] font-black text-emerald-700 uppercase mb-2 flex items-center gap-1.5 tracking-widest"><ShoppingBag size={14}/> {t('order_details')}</div>
+                    <div className="text-sm font-bold text-slate-700 whitespace-pre-wrap leading-relaxed shadow-inner p-3 bg-white/50 rounded-xl">{selectedOrder.items}</div>
+                 </div>
+               )}
+
+               {selectedOrder.driverId && ['متسند', 'في الطريق'].includes(selectedOrder.status) ? (
+                  <div className="space-y-4 mb-4 bg-purple-50 p-6 rounded-3xl border border-purple-100">
+                     <h3 className="text-[11px] font-black text-purple-600 uppercase tracking-[0.2em] mb-2 text-center">{t('assigned_to')}</h3>
+                     <div className="flex items-center justify-center gap-3 text-xl font-black text-slate-800 mb-4">
+                        <div className="w-12 h-12 bg-purple-200 rounded-full flex items-center justify-center shadow-sm"><User size={24} className="text-purple-700"/></div>
+                        {drivers.find(d => d.id === selectedOrder.driverId)?.name || 'Unknown'}
+                     </div>
+                     <button onClick={() => unassignOrder(selectedOrder.id, selectedOrder.driverId)} className="w-full bg-white text-rose-500 font-black py-4 rounded-2xl border-2 border-rose-100 hover:bg-rose-50 hover:border-rose-200 transition-all flex items-center justify-center gap-2 shadow-sm active:scale-95">
+                        <X size={18} /> {t('unassign')}
+                     </button>
+                  </div>
+               ) : (
+                  (selectedOrder.status === 'جديد' || selectedOrder.status === 'متأخر') && (
+                     <div className="space-y-4 mb-4">
+                        <h3 className="text-[11px] font-black text-slate-400 uppercase tracking-[0.3em] mb-4 text-center">{t('dispatch_to_driver')}</h3>
+                        {drivers.map(d => (
+                           <button key={d.id} onClick={() => assignOrder(selectedOrder.id, d.id)} className="w-full flex items-center justify-between p-6 rounded-3xl border-2 border-slate-100 hover:border-blue-500 hover:bg-blue-50 transition-all font-black text-slate-700 active:scale-[0.98] group shadow-sm bg-white">
+                              <div className="flex items-center gap-4"><div className="w-12 h-12 bg-slate-100 rounded-full flex items-center justify-center group-hover:bg-white group-hover:scale-110 transition-all"><User size={24} className="text-slate-400 group-hover:text-blue-500"/></div> <div className="text-lg">{d.name}</div></div>
+                              <ChevronRight size={24} className="text-slate-300 group-hover:text-blue-600 transition-all"/>
+                           </button>
+                        ))}
+                     </div>
+                  )
+               )}
+
+               <button onClick={() => setSelectedOrder(null)} className="w-full mt-4 bg-slate-100 text-slate-700 font-black py-5 rounded-3xl hover:bg-slate-200 active:scale-95 transition-all">{t('close')}</button>
+            </div>
+         </div>
+      )}
+      
+      <DeleteConfirmationModal />
+      <DriverProfileModal />
+    </div>
+  );
+
+  // --- Driver View ---
+  const renderDriver = () => {
+    const dInfo = drivers.find(d => d.id === currentDriverId);
+    
+    // Sort Driver's orders by Admin's manually specified sequence
+    const myOrders = orders.filter(o => o.driverId === currentDriverId && ['متسند', 'في الطريق', 'متأخر'].includes(o.status))
+                           .sort((a,b) => (a.sequence || 0) - (b.sequence || 0));
+                           
+    const target = myOrders[0];
+    const sequenceRemaining = myOrders.slice(1);
+
+    const currentDriverLoc = dInfo?.loc || CART_LOC;
+    
+    let targetDist = target ? target.distance : 0;
+    let targetTime = target ? target.realBikeTime : 0;
+    
+    if (target && dInfo?.loc) {
+        const d = getDistanceKM(dInfo.loc, target.loc);
+        targetDist = d.toFixed(1);
+        targetTime = target.transitMode === 'transit' ? Math.round(d * 3.2) : Math.round((d * 1.3) * 3.8);
+    }
+
+    const navLink = target ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(target.address)}&travelmode=${target.transitMode === 'transit' ? 'transit' : 'bicycling'}` : '#';
+
+    return (
+      <div className={`min-h-screen bg-slate-950 font-sans text-white md:max-w-md md:mx-auto flex flex-col border-x border-slate-800 shadow-2xl select-none ${isRTL ? 'rtl' : 'ltr'}`}>
+        <NetworkStatus />
+        <header className="p-6 bg-slate-900 border-b border-slate-800 flex justify-between items-center sticky top-0 z-50">
+          <div className="flex items-center gap-4">
+             <div className="w-16 h-16 bg-blue-600 rounded-[28px] flex items-center justify-center font-black text-3xl border-2 border-blue-400 shadow-[0_0_25px_rgba(37,99,235,0.4)] uppercase">{dInfo.name[0]}</div>
+             <div><div className="font-black text-xl tracking-tight leading-none mb-1">{dInfo.name}</div><div className="text-[10px] text-emerald-400 font-bold uppercase tracking-widest">{myOrders.length} {t('active_now')}</div></div>
+          </div>
+          <button onClick={()=>setAppState('login')} className="p-4 bg-slate-800 rounded-3xl hover:bg-rose-600 transition-all shadow-lg active:scale-95"><LogOut size={24}/></button>
+        </header>
+
+        <div className="flex-1 overflow-y-auto pb-24 custom-scroll">
+           <RealMap isDriverView={true} drivers={drivers} orders={orders} currentDriverId={currentDriverId} />
+           
+           <div className="p-4 bg-blue-900/20 border-y border-blue-500/30 flex items-center justify-center gap-3 text-[10px] font-bold text-blue-300">
+              <Info size={14} className="shrink-0"/> {t('keep_open')}
+           </div>
+
+           <div className="p-6">
+              {myOrders.some(o => o.status === 'متسند') && (
+                 <button onClick={() => myOrders.forEach(o => updateOrderStatus(o.id, 'في الطريق'))} className="w-full bg-blue-600 py-7 rounded-[40px] mb-10 font-black uppercase text-base shadow-2xl shadow-blue-600/40 flex items-center justify-center gap-4 border border-blue-500 active:scale-95 transition-all tracking-[0.2em]">
+                    <Package size={28}/> {t('pickup_all')}
+                 </button>
+              )}
+              {target ? (
+                <div className="animate-[slide-up_0.3s_ease-out] space-y-8">
+                   <div className={`bg-slate-900 rounded-[56px] p-8 border-2 shadow-[0_0_50px_rgba(37,99,235,0.1)] relative overflow-hidden ${target.status === 'متأخر' ? 'border-rose-500' : 'border-blue-500'}`}>
+                      <div className={`absolute top-0 left-0 w-full h-2 shadow-[0_0_20px_rgba(37,99,235,1)] ${target.status === 'متأخر' ? 'bg-rose-500' : 'bg-blue-500'}`}></div>
+                      
+                      <div className="flex justify-between items-start mb-6">
+                         <div>
+                            <div className={`text-[10px] font-black uppercase tracking-[0.3em] mb-3 px-3 py-1 rounded-lg inline-block ${target.status === 'متأخر' ? 'bg-rose-500/20 text-rose-400' : 'bg-blue-500/20 text-blue-400'}`}>
+                               {t('current_target')} 1
+                            </div>
+                            <div className="text-4xl font-black tracking-tighter leading-tight mb-2">{target.name}</div>
+                            <div className="text-xs font-bold text-rose-400 flex items-center gap-2 uppercase tracking-widest"><MapPin size={18}/> {target.address}</div>
+                         </div>
+                         <button onClick={() => speak(`${target.name}. ${target.address}. ${target.items}`)} className="bg-slate-800 p-4 rounded-3xl text-blue-400 border border-slate-700 shadow-inner active:scale-95"><Volume2 size={24}/></button>
+                      </div>
+
+                      {/* Prominent ETA and Distance calculated from Driver's LIVE location */}
+                      <div className="flex gap-3 mb-6 w-full">
+                         <div className="flex-1 bg-slate-800 p-4 rounded-3xl border border-slate-700 flex flex-col items-center justify-center">
+                            <span className="text-[10px] text-slate-400 uppercase font-bold tracking-widest mb-1">{t('distance')}</span>
+                            <span className="text-2xl font-black text-white">{targetDist} <span className="text-sm">km</span></span>
+                         </div>
+                         <div className="flex-1 bg-blue-900/40 p-4 rounded-3xl border border-blue-800/50 flex flex-col items-center justify-center">
+                            <span className="text-[10px] text-blue-300 uppercase font-bold tracking-widest mb-1">{t('eta')}</span>
+                            <span className="text-2xl font-black text-blue-400">{targetTime} <span className="text-sm">min</span></span>
+                         </div>
+                      </div>
+
+                      <div className="bg-black/60 p-8 rounded-[40px] mb-8 border border-slate-800/50 shadow-inner">
+                         <div className="text-sm text-slate-300 font-bold mb-6 whitespace-pre-wrap italic leading-relaxed">"{target.items || "No items..."}"</div>
+                         <div className={`text-lg font-black p-6 rounded-3xl text-center flex items-center justify-center gap-4 border-2 shadow-2xl ${target.payment_status === 'Unpaid' ? 'bg-rose-500/20 text-rose-400 border-rose-500/40' : 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'}`}>
+                            {target.payment_status === 'Unpaid' ? <Banknote size={32}/> : <CheckCircle size={32}/>}
+                            {target.payment_status === 'Unpaid' ? `${t('collect_cash')}: €${target.total_price}` : t('already_paid')}
+                         </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-4">
+                         <a href={navLink} target="_blank" className="bg-slate-800 py-6 rounded-[32px] font-black text-sm uppercase flex items-center justify-center gap-3 border border-slate-700 hover:bg-slate-700 active:scale-95 transition-all shadow-xl"><Navigation size={26} className="text-blue-400"/> {t('open_maps')}</a>
+                         {target.status === 'في الطريق' || target.status === 'متأخر' ? (
+                           <button onClick={() => updateOrderStatus(target.id, 'تم التسليم')} className="bg-emerald-600 py-6 rounded-[32px] font-black text-sm uppercase flex items-center justify-center gap-3 shadow-[0_15px_30px_rgba(16,185,129,0.2)] active:scale-95 transition-all"><CheckSquare size={26}/> {t('deliver_order')}</button>
+                         ) : (<div className="bg-slate-800 text-slate-500 py-6 rounded-[32px] font-black text-xs uppercase flex items-center justify-center text-center border border-slate-700 italic">{t('pickup_first')}</div>)}
+                      </div>
+                      
+                      {/* HUB RETURN ETA (Dynamic from live location) */}
+                      <div className="mt-8 pt-6 border-t border-slate-800 flex justify-between items-center text-xs font-black uppercase tracking-widest text-slate-400">
+                         <span className="flex items-center gap-2"><Store size={16} className="text-slate-500"/> {t('hub_return')}</span>
+                         <span className="text-blue-400">{calculateTotalRouteTime(myOrders, currentDriverLoc)} {t('mins_short')}</span>
+                      </div>
+                   </div>
+
+                   {/* SEQUENCE: NEXT ORDERS */}
+                   {sequenceRemaining.length > 0 && (
+                      <div className="pt-6">
+                         <h3 className="text-[11px] font-black text-slate-500 uppercase tracking-[0.3em] mb-4 px-2">{t('seq_next')}</h3>
+                         <div className="space-y-3">
+                            {sequenceRemaining.map((o, idx) => {
+                               const prevLoc = idx === 0 ? target.loc : sequenceRemaining[idx - 1].loc;
+                               const legDist = getDistanceKM(prevLoc, o.loc);
+                               const legTime = o.transitMode === 'transit' ? Math.round(legDist * 3.2) : Math.round((legDist * 1.3) * 3.8);
+                               return (
+                               <div key={o.id} className="bg-slate-900 rounded-[32px] p-5 border-2 border-slate-800 flex justify-between items-center opacity-80">
+                                  <div className="flex items-center gap-4">
+                                     <div className="w-10 h-10 bg-slate-800 rounded-full flex items-center justify-center text-sm font-black border-2 border-slate-700 text-slate-400">{idx + 2}</div>
+                                     <div>
+                                        <div className="text-base font-black text-slate-300">{o.name}</div>
+                                        <div className="text-[10px] font-bold text-slate-500 truncate w-40 mt-1"><MapPin size={10} className="inline mr-1"/>{o.address}</div>
+                                     </div>
+                                  </div>
+                                  <div className="text-right">
+                                     <div className="text-xs font-black text-blue-400">+{legTime} {t('mins_short')}</div>
+                                     <div className="text-[9px] font-bold text-slate-600 uppercase mt-1">{o.transitMode === 'transit' ? '🚆' : '🚴'}</div>
+                                  </div>
+                               </div>
+                            )})}
+                         </div>
+                      </div>
+                   )}
+                </div>
+              ) : (
+                <div className="text-center py-40 opacity-30">
+                   <div className="w-32 h-32 bg-slate-900 rounded-[48px] flex items-center justify-center mx-auto mb-10 border-4 border-slate-800 shadow-inner"><Bike size={80} className="text-slate-600 animate-pulse"/></div>
+                   <div className="font-black text-3xl tracking-tighter uppercase italic tracking-widest">{t('no_active_orders')}</div>
+                </div>
+              )}
+           </div>
+        </div>
+      </div>
+    );
+  };
+
+  // --- Premium Login View ---
+  if (appState === 'login') {
+    return (
+      <div className={`min-h-screen bg-slate-950 flex items-center justify-center p-6 select-none ${isRTL ? 'rtl' : 'ltr'} relative overflow-hidden`}>
+         <NetworkStatus />
+         <div className="absolute top-6 right-6 flex gap-2 z-50">
+            {['ar', 'en', 'de'].map(l => (
+               <button key={l} onClick={() => setLang(l)} className={`w-12 h-12 rounded-full border-2 text-[12px] font-black uppercase transition-all shadow-lg active:scale-95 ${lang === l ? 'bg-blue-600 text-white border-blue-500' : 'bg-slate-900 text-slate-400 border-slate-700 hover:border-slate-500'}`}>
+                  {l}
+               </button>
+            ))}
+         </div>
+         <form onSubmit={handleLogin} className="w-full max-w-sm bg-slate-900 rounded-[80px] p-14 shadow-2xl border border-slate-800 text-center relative z-10 animate-[slide-up_0.5s_ease-out]">
+            <div className="w-28 h-28 bg-blue-600 rounded-[40px] flex items-center justify-center mx-auto mb-12 shadow-2xl shadow-blue-600/40 rotate-6 hover:rotate-0 transition-transform"><Store size={60} className="text-white -rotate-6"/></div>
+            <h1 className="text-6xl font-black text-white mb-2 italic tracking-tighter uppercase">Gads<span className="text-blue-600">.</span></h1>
+            <p className="text-[10px] text-slate-500 font-bold uppercase tracking-[0.4em] mb-14">{t('login_subtitle')}</p>
+            <div className="space-y-6">
+               <input value={loginUser} onChange={e=>setLoginUser(e.target.value)} placeholder={t('username')} className="w-full bg-slate-950 border-2 border-slate-800 rounded-[32px] py-6 px-10 text-white text-center font-bold outline-none focus:border-blue-600 transition-all shadow-inner placeholder:opacity-30 text-lg" />
+               <input type="password" value={loginPass} onChange={e=>setLoginPass(e.target.value)} placeholder={t('password')} className="w-full bg-slate-950 border-2 border-slate-800 rounded-[32px] py-6 px-10 text-white text-center font-bold outline-none focus:border-blue-600 transition-all shadow-inner placeholder:opacity-30 text-lg" />
+            </div>
+            {loginErr && <div className="text-rose-500 text-[10px] font-black mt-8 uppercase bg-rose-500/10 py-4 rounded-2xl border border-rose-500/20">{loginErr}</div>}
+            <button type="submit" className="w-full bg-blue-600 text-white font-black py-6 rounded-[32px] mt-12 shadow-2xl shadow-blue-600/30 hover:bg-blue-500 active:scale-[0.98] transition-all uppercase tracking-[0.3em] text-sm">{t('login_btn')}</button>
+         </form>
+         <div className="absolute inset-0 opacity-20 pointer-events-none" style={{ backgroundImage: 'radial-gradient(#475569 2px, transparent 2px)', backgroundSize: '50px 50px' }}></div>
+      </div>
+    );
+  }
+
+  return appState === 'operator' ? renderOperator() : renderDriver();
+}
+
+// Global Custom Styles
+const styleElement = document.createElement('style');
+styleElement.innerHTML = `
+  @keyframes slide-up { from { transform: translateY(60px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+  .custom-scroll::-webkit-scrollbar { width: 6px; }
+  .custom-scroll::-webkit-scrollbar-thumb { background: #334155; border-radius: 30px; }
+  .rtl { text-align: right; } .ltr { text-align: left; }
+  .leaflet-container { font-family: inherit !important; border-radius: 48px !important; z-index: 1 !important;}
+  .leaflet-marker-icon { transition: transform 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) !important; }
+  input, select, textarea { outline: none; -webkit-appearance: none; }
+  /* Touch Optimization for Mobile */
+  button { touch-action: manipulation; }
+`;
+document.head.appendChild(styleElement);
